@@ -738,12 +738,15 @@ class StrandsDeciderModel(nn.Module):
         attn_implementation: str | None = None,
         trainable: bool = False,
         host_embeddings: bool | None = None,
+        quant_mode: str = "per-forward",
     ) -> StrandsDeciderModel:
         """Load checkpoint `path` (a local directory or a Hub id) to serve it, or with
         `trainable` to train it on: the adapter trains, and the attention is the one training
         uses. `host_embeddings`, when given, replaces the checkpoint's setting. A model
         checkpoint (training.export_v2, a released v2 model) loads as its merged weights and
-        its readout, to evaluate."""
+        its readout, to evaluate. A model checkpoint with a `quant/` folder (training.quantize)
+        then has its quantized decoder layers installed, decoded in each forward
+        (`quant_mode` "per-forward") or once at load ("dequantized"); see strands_decider.quant."""
         from .decision import is_model_checkpoint  # here: decision imports this module
 
         path = checkpoint_dir(path)
@@ -761,6 +764,10 @@ class StrandsDeciderModel(nn.Module):
                 config, device_map=device_map, attn_implementation=attn_implementation
             )
             model.set_readout(path)
+            from . import quant
+
+            if quant.is_quantized(path):
+                quant.apply(model.torso, path, mode=quant_mode)
             return model
         config = StrandsDeciderConfig.from_json(config_path(path))
         config.base_revision = base_revision(path, config)
