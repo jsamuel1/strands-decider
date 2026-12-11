@@ -26,7 +26,8 @@ delete, a failed delete leaves no pending key, and the next run lists the same o
 
 `dirty` lists every keyed input file whose bytes or exec bit differ from HEAD, is absent from HEAD (untracked, even
 if .gitignore'd), or is in HEAD but missing on disk. It walks the same files the keys hash, so an input that can
-change a key can never be missed by it, plus the scripts that set the pins and drive the build and deployment
+change a key can never be missed by it, plus the files a stage reads but does not key (NOT_KEYED: the package
+metadata weights.sh copies) and the scripts that set the pins and drive the build and deployment
 (UNKEYED_SOURCES: keying them would rebuild the weights for a comment edit, but a dirty pin or deploy setting
 would still not be reproducible from HEAD). An empty list means checking out HEAD reproduces every stage's inputs;
 the manifest records the list, and deploy.py, bench.py and summarize.py refuse a build whose list is not empty.
@@ -68,7 +69,9 @@ INPUTS = {
         "examples/lambda-kleidiai/baseline/weights.sh",
         "examples/lambda-kleidiai/weights",
         "examples/lambda/prepare_model.py",
-        "src/strands_decider",
+        # weights.sh copies all of src/ and pip-installs it (packages.find where=src). With only strands_decider there
+        # this hashes the same files, so the key is unchanged; a new package dir under src/ now changes it.
+        "src",
         "pyproject.toml",
     ],
     # What container_build.sh copies or compiles (the shim, snapstart engine, PR #77 app, the package sources).
@@ -90,8 +93,9 @@ PINS = {
     "quant": ["QUANT_TYPE"],
 }
 SKIP_DIRS = {"__pycache__", ".pytest_cache", ".ruff_cache"}
-# Files a stage's container reads that cannot change its output: weights.sh copies the root README and LICENSE only
-# because the package's metadata names them. Keying on them would rebuild the weights (about an hour) for a doc edit.
+# Files a stage's container reads but its key leaves out: weights.sh copies the root README and LICENSE because the
+# package's metadata names them. Keying on them would rebuild the weights (about an hour) for a doc edit, but they are
+# still build inputs (a deleted one fails `pip install`), so dirty() checks them with the stage's keyed inputs.
 NOT_KEYED = {"weights": ["README.md", "LICENSE"]}
 # Not keyed, but what reproduces a run from its commit: the pins (build.sh), the cache logic, the deployed function
 # configuration (deploy.py), the harness and its fixed request set. dirty() checks them with the stage inputs.
@@ -167,13 +171,13 @@ def _git(repo: str, *args: str, stdin: str | None = None) -> str:
 def dirty(
     repo: str, stages: list[str] | tuple[str, ...] = ORDER, extra: list[str] | None = None
 ) -> list[str]:
-    """Every keyed input of `stages` (and of `extra`, default UNKEYED_SOURCES) that checking out HEAD would not
-    reproduce, as `<why> <path>`:
+    """Every input of `stages` (keyed, and NOT_KEYED) and of `extra` (default UNKEYED_SOURCES) that checking out
+    HEAD would not reproduce, as `<why> <path>`:
     `untracked` (on disk, not in HEAD, ignored or not), `modified` (bytes differ), `mode` (exec bit differs),
     `deleted` (in HEAD, not on disk). Bytes are hashed raw (`--no-filters`): the build reads the working file, not
     the normalized blob. Empty when HEAD reproduces them all."""
     extra = UNKEYED_SOURCES if extra is None else extra
-    paths = sorted({p for s in stages for p in INPUTS[s]} | set(extra))
+    paths = sorted({p for s in stages for p in INPUTS[s] + NOT_KEYED.get(s, [])} | set(extra))
     if not paths:
         return []
     head: dict[str, tuple[str, str]] = {}
@@ -182,7 +186,8 @@ def dirty(
             meta, rel = item.split("\t", 1)
             mode, _type, blob = meta.split()
             head[rel] = (mode, blob)
-    walked = [rel for _p, files in input_files(repo, paths) for rel in files or []]
+    # Stages can name overlapping paths (weights keys src/, zip keys src/strands_decider): report each file once.
+    walked = sorted({rel for _p, files in input_files(repo, paths) for rel in files or []})
     blobs = (
         _git(
             repo, "hash-object", "--no-filters", "--stdin-paths", stdin="\n".join(walked) + "\n"

@@ -323,7 +323,7 @@ def _git(repo, *a):
 def repo(tmp_path):
     """A git repo holding every stage input and harness script, committed clean."""
     r, _build = rw._repo(tmp_path)
-    for p in buildcache.UNKEYED_SOURCES:
+    for p in buildcache.UNKEYED_SOURCES + [f for fs in buildcache.NOT_KEYED.values() for f in fs]:
         (r / p).parent.mkdir(parents=True, exist_ok=True)
         (r / p).write_text(f"{p}\n")
     (r / ".gitignore").write_text("*.local\n")
@@ -378,8 +378,50 @@ def test_dirty_finds_every_kind_of_input_change(repo, change, want):
     assert buildcache.dirty(str(repo)) == [want]
 
 
+@pytest.mark.parametrize("name", ["README.md", "LICENSE"])
+def test_dirty_finds_edited_or_deleted_package_metadata(repo, name):
+    """weights.sh copies these into the package it pip-installs: not keyed (a doc edit must not rebuild the weights),
+    but a build from edited or missing ones is not reproducible from HEAD."""
+    assert name in buildcache.NOT_KEYED["weights"]
+    (repo / name).write_text("edited\n")
+    assert buildcache.dirty(str(repo)) == [f"modified {name}"]
+    (repo / name).unlink()
+    assert buildcache.dirty(str(repo)) == [f"deleted {name}"]
+    assert buildcache.dirty(str(repo), stages=("zip",)) == []  # only the weights stage reads them
+
+
+def test_package_metadata_dirt_keeps_every_key(repo, tmp_path):
+    build = tmp_path / "build"
+    base = rw._keys(repo, build)
+    (repo / "README.md").write_text("edited\n")
+    assert rw._keys(repo, build) == base
+    assert buildcache.dirty(str(repo)) == ["modified README.md"]
+
+
+def test_weights_script_copies_only_listed_metadata():
+    """Every root file weights.sh copies into /tmp/pkg is keyed or NOT_KEYED, so dirty() sees it."""
+    import re
+
+    line = next(
+        x for x in (BASE / "weights.sh").read_text().splitlines() if "/tmp/pkg/" in x and "cp " in x
+    )
+    copied = {m for m in re.findall(r"/repo/(\S+)", line)}
+    assert copied <= set(buildcache.INPUTS["weights"]) | set(buildcache.NOT_KEYED["weights"])
+    assert {"README.md", "LICENSE", "src"} <= copied
+
+
+def test_new_package_under_src_is_a_weights_input(repo, tmp_path):
+    """weights.sh installs every package under src/, not only strands_decider."""
+    build = tmp_path / "build"
+    base = rw._keys(repo, build)
+    (repo / "src/other").mkdir()
+    (repo / "src/other/__init__.py").write_text("x\n")
+    assert rw._keys(repo, build)["weights"] != base["weights"]
+    assert rw._keys(repo, build)["zip"] != base["zip"]  # downstream of weights
+    assert buildcache.dirty(str(repo)) == ["untracked src/other/__init__.py"]
+
+
 def test_dirty_ignores_files_outside_the_inputs(repo):
-    (repo / "README.md").write_text("doc edit\n")
     (repo / "notes.txt").write_text("scratch\n")
     (repo / "examples/lambda-kleidiai/baseline/README.md").write_text("doc\n")
     assert buildcache.dirty(str(repo)) == []
