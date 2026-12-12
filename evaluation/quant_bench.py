@@ -11,16 +11,18 @@ argmax of the gold distribution and trained-on as that distribution (`Example.ta
 
 `run` loads the checkpoint once onto CUDA and reports, on the evaluation split:
 
-- memory: the torso's resident weight bytes, CUDA memory allocated after load, the peak while
-  evaluating, and the bytes of the quantized layers on disk;
+- memory: the torso's resident weight bytes, CUDA memory allocated after load and the peak while
+  evaluating (through `StrandsDeciderModel`), the same two for the serving engine, and the bytes
+  of the quantized layers on disk;
 - accuracy, calibration error (`training.evaluate`'s ECE, 10 bins, on the confidence the
   server reports) and NLL, "pre" at the temperature the checkpoint ships with and "post" at a
   temperature fitted by NLL on the calibration split for this checkpoint, as
   `training.evaluate calibrate` fits a v2 checkpoint;
 - the benchmark's own scores (accuracy against the gold argmax, KL from gold, Brier, ECE of
   the top probability), pre and post;
-- latency: the median and p95 of 30 single-case requests through `SystemOneEngine.ask` (the
-  serving path: one state, its five questions) after 3 warm-ups.
+- latency: the median and p95 of 30 single-case requests (one state, its five questions)
+  through `load_decision_engine`, the engine `strands-decider serve` builds for a model
+  checkpoint, after 3 warm-ups.
 
 It writes `result.json` and `predictions.jsonl` (each decision's probabilities, pre and post);
 `--write-temperature` also writes the fitted temperature into the checkpoint's own
@@ -45,7 +47,6 @@ import torch
 import typer
 
 from strands_decider import core, quant
-from strands_decider.infer import EngineConfig, SystemOneEngine
 from strands_decider.modeling import StrandsDeciderModel
 from training.data.format import Example
 from training.data.strands_v2 import convert
@@ -151,19 +152,43 @@ def _weight_bytes(module: torch.nn.Module) -> int:
     return sum(t.numel() * t.element_size() for t in tensors)
 
 
-def latency(engine: SystemOneEngine, cases: list[dict[str, Any]], n: int = 30) -> dict[str, float]:
-    """Seconds per single-case request through the serving path, after 3 warm-ups."""
+def _sync(device: str) -> None:
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+
+
+def latency(
+    checkpoint: str, cases: list[dict[str, Any]], device: str, quant_mode: str, n: int = 30
+) -> dict[str, Any]:
+    """Seconds per single-case request through the serving path (`load_decision_engine`, the
+    engine `strands-decider serve` builds for a model checkpoint), after 3 warm-ups; and the
+    CUDA memory that engine holds after load."""
+    from strands_decider.core import Request
+    from strands_decider.decision import load_decision_engine
+
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+    engine = load_decision_engine(checkpoint, device=device, quant_mode=quant_mode)
+    resident = torch.cuda.memory_allocated() if device.startswith("cuda") else None
     times = []
     for i in range(n + 3):
         case = cases[i % len(cases)]
-        torch.cuda.synchronize()
+        request = Request.model_validate({"state": case["state"], "questions": case["questions"]})
+        _sync(device)
         t0 = time.perf_counter()
-        engine.ask(case["state"], case["questions"])
-        torch.cuda.synchronize()
+        engine.evaluate(request)
+        _sync(device)
         if i >= 3:
             times.append(time.perf_counter() - t0)
     times.sort()
-    return {"p50_s": statistics.median(times), "p95_s": times[int(0.95 * (len(times) - 1))]}
+    peak = torch.cuda.max_memory_allocated() if device.startswith("cuda") else None
+    return {
+        "p50_s": statistics.median(times),
+        "p95_s": times[max(math.ceil(0.95 * len(times)) - 1, 0)],
+        "serving_allocated_bytes": resident,
+        "serving_peak_bytes": peak,
+    }
 
 
 def write_temperature(checkpoint: str, t: float) -> None:
@@ -186,40 +211,45 @@ def run_cmd(
     batch_size: int = typer.Option(16, "--batch-size"),
     limit: int = typer.Option(0, "--limit", help="Cases per split (0: all), for a smoke run."),
     write: bool = typer.Option(False, "--write-temperature"),
+    device: str = typer.Option("cuda", "--device", help="cuda; cpu for a smoke run."),
+    latency_n: int = typer.Option(30, "--latency-n"),
 ) -> None:
     """Load, fit the temperature on the train split, evaluate on the test split."""
     os.makedirs(out, exist_ok=True)
+    cuda = device.startswith("cuda")
     calib_cases, test_cases = typed_decisions_cases("train"), typed_decisions_cases("test")
     if limit:
         calib_cases, test_cases = calib_cases[:limit], test_cases[:limit]
     calib, test = to_examples(calib_cases), to_examples(test_cases)
 
     t0 = time.perf_counter()
-    model = StrandsDeciderModel.load(checkpoint, quant_mode=quant_mode)
-    engine = SystemOneEngine(model, EngineConfig(device="cuda"))
-    torch.cuda.synchronize()
+    model = StrandsDeciderModel.load(checkpoint, quant_mode=quant_mode).to(device).eval()
+    _sync(device)
     load_s = time.perf_counter() - t0
-    after_load = torch.cuda.memory_allocated()
+    after_load = torch.cuda.memory_allocated() if cuda else None
     weights = _weight_bytes(model.torso)
+    length = model.config.max_length
 
-    def logits(examples: list[Example]) -> Any:
-        return collect_logits(
-            model, examples, device="cuda", batch_size=batch_size,
-            max_length=model.config.max_length,
-        )  # fmt: skip
-
-    torch.cuda.reset_peak_memory_stats()
+    if cuda:
+        torch.cuda.reset_peak_memory_stats()
     t1 = time.perf_counter()
-    tl, ty, ts, tex = logits(test)
+    tl, ty, ts, tex = collect_logits(
+        model, test, device=device, batch_size=batch_size, max_length=length
+    )
     eval_s = time.perf_counter() - t1
-    peak = torch.cuda.max_memory_allocated()
-    cl, cy, cs, _ = logits(calib)
+    peak = torch.cuda.max_memory_allocated() if cuda else None
+    cl, cy, cs, _ = collect_logits(
+        model, calib, device=device, batch_size=batch_size, max_length=length
+    )
     shipped = float(model.config.temperature)
     fitted = float(fit_temperature(cl, cy, cs))
     eps = model.config.ordinal_smoothing
     pre = predictions_from_logits(tl, ty, ts, tex, shipped, eps)
     post = predictions_from_logits(tl, ty, ts, tex, fitted, eps)
-    lat = latency(engine, test_cases)
+    del model
+    if cuda:
+        torch.cuda.empty_cache()
+    lat = latency(checkpoint, test_cases, device, quant_mode, latency_n)
     if write:
         write_temperature(checkpoint, fitted)
 
@@ -230,12 +260,14 @@ def run_cmd(
         "variant": None if q is None else {k: v for k, v in q.items() if k not in skip},
         "quantized_layers": 0 if q is None else len(q["layers"]),
         "quant_mode": None if q is None else ("torchao" if q["format"] == "fp8" else quant_mode),
-        "gpu": torch.cuda.get_device_name(),
+        "gpu": torch.cuda.get_device_name() if cuda else device,
         "torch": torch.__version__,
         "memory": {
             "torso_weight_bytes": weights,
             "allocated_after_load_bytes": after_load,
             "peak_allocated_eval_bytes": peak,
+            "serving_allocated_bytes": lat.pop("serving_allocated_bytes"),
+            "serving_peak_bytes": lat.pop("serving_peak_bytes"),
             "quant_disk_bytes": quant.runtime.stored_bytes(checkpoint),
         },
         "temperature": {"shipped": shipped, "fitted": fitted},

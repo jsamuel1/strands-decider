@@ -47,10 +47,13 @@ def load_backend(
     max_batch: int = 32,
     max_batch_tokens: int | None = None,
     device_map: str | dict[str, int | str] | None = None,
+    quant_mode: str = "per-forward",
 ) -> TransformersBackend:
     """The model checkpoint in directory `path` on `device`, in `dtype` (the device's own by
     default). The vision encoder is built only with the image processor (`load_image_processor`),
-    and the audio tower never: the core refuses audio, and it has no SDPA path.
+    and the audio tower never: the core refuses audio, and it has no SDPA path. A checkpoint with
+    a `quant/` folder (training.quantize) has its quantized decoder layers installed, decoded in
+    each forward (`quant_mode` "per-forward") or once at load ("dequantized").
 
     `device_map` (CUDA only, such as "auto") splits the model across the visible GPUs, for a
     model larger than one: transformers places each layer, and the model is not moved after.
@@ -83,6 +86,10 @@ def load_backend(
     )
     if device_map is not None:
         _check_on_gpus(path, model)
+    from .. import quant
+
+    if quant.is_quantized(path):  # before the move: the stored form goes to the device, not bf16
+        quant.apply(model.model.language_model, path, mode=quant_mode)
     use_prefix_bidir(model)
     # Split: the layers stay where the map put them; moving the model would gather them on one GPU.
     return TransformersBackend(

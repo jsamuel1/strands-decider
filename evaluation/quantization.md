@@ -8,7 +8,8 @@ calibration error is the guard; accuracy is the second one.
 Code:
 - [`training/quantize.py`](../training/quantize.py) writes a quantized checkpoint.
 - [`strands_decider/quant`](../src/strands_decider/quant) holds the formats and their layers.
-- `StrandsDeciderModel.load(path, quant_mode=...)` loads a quantized checkpoint.
+- `StrandsDeciderModel.load(path, quant_mode=...)` and `strands-decider serve` load a quantized
+  checkpoint.
 - [`evaluation/quant_bench.py`](quant_bench.py) measures one checkpoint.
 
 ## Setup
@@ -43,9 +44,12 @@ Code:
   inside the forward, so the memory saving is real at inference and the decode costs time.
   `dequantized` decodes once at load, so it saves disk only. Each row of the log names the
   runtime it used. There is no fused CPTC kernel; the per-forward decode is plain PyTorch.
-- **Serving**: `strands-decider serve` loads through the Transformers backend, which does not
-  read `quant/` yet. Quantized checkpoints load through `StrandsDeciderModel.load` (and so
-  `training.evaluate` and this benchmark) only.
+- **Serving**: a quantized checkpoint is a model checkpoint with a `quant/` folder, so
+  `strands-decider serve <dir>` serves it as it is. The Transformers backend installs the
+  quantized layers at load, in the per-forward runtime; `load_decision_engine(...,
+  quant_mode="dequantized")` selects the other one. `StrandsDeciderModel.load(path,
+  quant_mode=...)` is the evaluation path. In `training/tests/test_quantize.py` the two paths
+  give the same answers, and per-forward matches dequantized to within 2e-3.
 
 ## Guard
 

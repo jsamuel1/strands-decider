@@ -7,7 +7,7 @@ model) and write a quantized copy of it.
     python -m training.quantize fp8 <checkpoint> <out>
 
 The output is the checkpoint's own files (linked, not copied) plus `quant/`
-(strands_decider/quant/runtime.py), which `StrandsDeciderModel.load` reads. Only nn.Linear layers
+(strands_decider/quant/runtime.py), which `StrandsDeciderModel.load` and the serving backend read. Only nn.Linear layers
 inside the decoder blocks are quantized: the readout, the norms and the embeddings keep their
 bf16 weights. Layers the model never runs (k_proj and v_proj of the KV-shared layers) are left
 out.
@@ -57,14 +57,12 @@ CPTC_FORMAT = 1
 
 
 def used_linears(model: StrandsDeciderModel) -> dict[str, nn.Linear]:
-    """decoder_linears without the projections a KV-shared layer holds but never runs."""
+    """The decoder linears the torso built. A KV-shared layer of Gemma 4 builds no k_proj or
+    v_proj (transformers 5.27); one that held them but never ran them would be left out too."""
     out = {}
     for name, lin in decoder_linears(model.torso).items():
         parent = model.torso.get_submodule(name.rpartition(".")[0])
-        if getattr(parent, "is_kv_shared_layer", False) and name.rsplit(".", 1)[1] in (
-            "k_proj",
-            "v_proj",
-        ):
+        if getattr(parent, "is_kv_shared_layer", False) and name.endswith(("k_proj", "v_proj")):
             continue
         out[name] = lin
     return out
