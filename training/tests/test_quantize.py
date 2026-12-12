@@ -158,3 +158,28 @@ def test_quantize_then_serve_and_evaluate(checkpoint, tmp_path):
         assert not isinstance(
             model.torso.embed_tokens, (runtime.CPTCLinear, runtime.IntGroupLinear)
         )
+
+
+def test_shards_merge_to_the_unsharded_run(checkpoint, tmp_path):
+    from safetensors.torch import load_file
+
+    run = CliRunner().invoke
+    codes = str(tmp_path / "codes.json")
+    args = ["tables", codes, "--bits", "4", "--depth", "8", "--samples", "8192", "--rounds", "1",
+            "--device", "cpu"]  # fmt: skip
+    assert run(quantize.app, args).exit_code == 0
+    common = ["--bits", "4", "--depth", "8", "--tables", codes, "--device", "cpu"]
+    whole, parts = str(tmp_path / "whole"), [str(tmp_path / "a"), str(tmp_path / "b")]
+    assert run(quantize.app, ["cptc", checkpoint, whole, *common]).exit_code == 0
+    for part, span in zip(parts, ("0:2", "2:4"), strict=True):
+        res = run(quantize.app, ["cptc", checkpoint, part, *common, "--layers", span])
+        assert res.exit_code == 0, res.output
+    merged = str(tmp_path / "merged")
+    res = run(quantize.app, ["merge", merged, *parts])
+    assert res.exit_code == 0, res.output
+    a = load_file(os.path.join(whole, "quant", "weights.safetensors"))
+    b = load_file(os.path.join(merged, "quant", "weights.safetensors"))
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    layers = sorted(runtime.read_config(merged)["layers"])
+    assert sorted(runtime.read_config(whole)["layers"]) == layers
+    assert run(quantize.app, ["merge", str(tmp_path / "twice"), parts[0], parts[0]]).exit_code

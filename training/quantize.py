@@ -2,7 +2,10 @@
 model) and write a quantized copy of it.
 
     python -m training.quantize hessians <checkpoint> --data <rows.jsonl> --out <dir> [--n 2048]
+    python -m training.quantize tables <codes.json> --bits 4,3 --depth 16
     python -m training.quantize cptc <checkpoint> <out> --bits 4 --depth 16 [--hessians <dir>]
+        [--tables <codes.json>] [--layers a:b]
+    python -m training.quantize merge <out> <shard> ...
     python -m training.quantize gptq <checkpoint> <out> --hessians <dir> [--bits 4 --group 128]
     python -m training.quantize fp8 <checkpoint> <out>
 
@@ -31,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import zlib
 from typing import Any
 
 import torch
@@ -275,6 +279,38 @@ def make_code(
     )
 
 
+def _signs(name: str, rows: int, cols: int, seed: int, device: str) -> tuple[torch.Tensor, ...]:
+    """The RHT sign vectors of layer `name`: a function of the name and the seed only, so a
+    layer gets the same signs in any shard."""
+    gen = torch.Generator().manual_seed(seed * 1_000_003 + zlib.crc32(name.encode()))
+    return hadamard.signs(cols, gen).to(device), hadamard.signs(rows, gen).to(device)
+
+
+def _layer_range(spec: str) -> tuple[int, int]:
+    lo, _, hi = spec.partition(":")
+    return int(lo or 0), int(hi or 10**9)
+
+
+@app.command("tables")
+def tables_cmd(
+    out: str = typer.Argument(..., help="A JSON file for the codes."),
+    bits: str = typer.Option("4,3", "--bits", help="Comma-separated K."),
+    depth: int = typer.Option(16, "--depth"),
+    samples: int = typer.Option(1 << 20, "--samples"),
+    rounds: int = typer.Option(12, "--rounds"),
+    device: str = typer.Option("cuda", "--device"),
+) -> None:
+    """Generate CPTC tables once, for `cptc --tables`: every shard then codes with the same one."""
+    result: dict[str, Any] = {}
+    for k in (int(b) for b in bits.split(",")):
+        t0 = time.time()
+        code, kb = make_code(k, depth, samples=samples, rounds=rounds, device=device)
+        result[str(k)] = {"code": code.to_dict(), "effective_bits": kb}
+        print(f"[tables] L={depth} K={k}: {kb:.3f} effective bits, {time.time() - t0:.0f}s")
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump(result, fh)
+
+
 @app.command("cptc")
 def cptc_cmd(
     checkpoint: str = typer.Argument(...),
@@ -291,27 +327,40 @@ def cptc_cmd(
     bits_of: str = typer.Option("", "--bits-of", help="name-substring=K,... per-layer overrides."),
     table_samples: int = typer.Option(1 << 20, "--table-samples"),
     table_rounds: int = typer.Option(12, "--table-rounds"),
+    tables: str | None = typer.Option(None, "--tables", help="From `tables`; else generated."),
+    layers_range: str = typer.Option("", "--layers", help="a:b, the decoder layers of a shard."),
     seed: int = typer.Option(0, "--seed", help="The RHT sign vectors."),
-    group_tiles: int = typer.Option(1 << 15, "--group-tiles", help="Tiles per quantizer call."),
+    group_tiles: int = typer.Option(1 << 14, "--group-tiles", help="Tiles per encoder call."),
     device: str = typer.Option("cuda", "--device"),
 ) -> None:
-    """CPTC: RHT, one scale per matrix, adaptive rounding, K bits per value."""
+    """CPTC: RHT, one scale per matrix, adaptive rounding, K bits per value. A `--layers` shard
+    writes only its layers; `merge` joins shards into one checkpoint."""
     t0 = time.time()
     model = load(checkpoint, device)
-    layers = used_linears(model)
+    first, last = _layer_range(layers_range)
+    layers = {n: m for n, m in used_linears(model).items() if first <= int(n.split(".")[1]) < last}
     skipped = [n for n in layers if any(s and s in n for s in skip.split(","))]
     names = [n for n in layers if n not in skipped]
     overrides = dict(kv.split("=") for kv in bits_of.split(",") if kv)
     k_of = {n: next((int(k) for s, k in overrides.items() if s in n), bits) for n in names}
     codes: dict[int, cptc.Code] = {}
     table_bits: dict[int, float] = {}
+    stored = {}
+    if tables:
+        with open(tables, encoding="utf-8") as fh:
+            stored = json.load(fh)
     for k in sorted(set(k_of.values())):
-        codes[k], table_bits[k] = make_code(
-            k, depth, samples=table_samples, rounds=table_rounds, device=device
-        )
+        if str(k) in stored:
+            codes[k] = cptc.Code.from_dict(stored[str(k)]["code"])
+            table_bits[k] = float(stored[str(k)]["effective_bits"])
+            if codes[k].depth != depth:
+                raise typer.BadParameter(f"{tables}: K={k} is L={codes[k].depth}, not {depth}")
+        else:
+            codes[k], table_bits[k] = make_code(
+                k, depth, samples=table_samples, rounds=table_rounds, device=device
+            )
         print(f"[cptc] table L={depth} K={k}: {table_bits[k]:.3f} effective bits", flush=True)
     hs = _hessians(hessians)
-    gen = torch.Generator().manual_seed(seed)
     tensors: dict[str, torch.Tensor] = {}
     report: dict[str, Any] = {}
     for k in sorted(codes):
@@ -341,8 +390,7 @@ def cptc_cmd(
             for name in members:
                 w = layers[name].weight.detach().to(device).float()
                 rows, cols = w.shape
-                s_in = hadamard.signs(cols, gen).to(device)
-                s_out = hadamard.signs(rows, gen).to(device)
+                s_in, s_out = _signs(name, rows, cols, seed, device)
                 wr = hadamard.rotate(w, s_out, s_in)
                 scale = float(wr.square().mean().sqrt()) / (rms_table * LOADING)
                 h_in = h_out = None
@@ -385,6 +433,7 @@ def cptc_cmd(
         "hessians": hessians,
         "loading": LOADING,
         "seed": seed,
+        "layer_range": layers_range or "all",
         "source": checkpoint,
         "seconds": round(time.time() - t0),
         "layer_error": report,
@@ -402,6 +451,44 @@ def cptc_cmd(
 
 
 # ---------------------------------------------------------------- GPTQ and FP8
+
+
+@app.command("merge")
+def merge_cmd(
+    out: str = typer.Argument(..., help="The merged checkpoint."),
+    shards: list[str] = typer.Argument(..., help="`cptc --layers` outputs of one checkpoint."),
+) -> None:
+    """Join CPTC shards (the same source, codes and seed; disjoint layers) into one checkpoint."""
+    from safetensors.torch import load_file
+
+    configs = []
+    for s in shards:
+        with open(os.path.join(s, QUANT_DIR, CONFIG_FILE), encoding="utf-8") as fh:
+            configs.append(json.load(fh))
+    first = configs[0]
+    same = ("format", "source", "seed", "codes", "rounding", "hessians", "loading")
+    for s, c in zip(shards, configs, strict=True):
+        if any(c.get(k) != first.get(k) for k in same):
+            raise typer.BadParameter(f"{s}: not a shard of the same run as {shards[0]}")
+    names = [n for c in configs for n in c["layers"]]
+    if len(set(names)) != len(names):
+        raise typer.BadParameter("shards overlap")
+    tensors: dict[str, torch.Tensor] = {}
+    for s in shards:
+        tensors |= load_file(os.path.join(s, QUANT_DIR, WEIGHTS_FILE))
+    link_checkpoint(first["source"], out)
+    config = {
+        **first,
+        "layers": names,
+        "skipped": [n for c in configs for n in c["skipped"]],
+        "code_of": {k: v for c in configs for k, v in c["code_of"].items()},
+        "layer_error": {k: v for c in configs for k, v in c["layer_error"].items()},
+        "layer_range": "all",
+        "shards": [c.get("layer_range") for c in configs],
+        "seconds": max(c["seconds"] for c in configs),
+    }
+    write_quant(out, config, tensors)
+    print(f"[merge] {len(names)} layers from {len(shards)} shards -> {out}")
 
 
 @app.command("gptq")
