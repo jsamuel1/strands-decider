@@ -223,7 +223,9 @@ def run_cmd(
     calib, test = to_examples(calib_cases), to_examples(test_cases)
 
     t0 = time.perf_counter()
-    model = StrandsDeciderModel.load(checkpoint, quant_mode=quant_mode).to(device).eval()
+    model = StrandsDeciderModel.load(checkpoint, quant_mode=quant_mode, bf16_readout=True)
+    model = model.to(device).eval()
+    readout_dtype = str(next(model.head.parameters()).dtype)
     _sync(device)
     load_s = time.perf_counter() - t0
     after_load = torch.cuda.memory_allocated() if cuda else None
@@ -261,6 +263,8 @@ def run_cmd(
         "quantized_layers": 0 if q is None else len(q["layers"]),
         "quant_mode": None if q is None else ("torchao" if q["format"] == "fp8" else quant_mode),
         "gpu": torch.cuda.get_device_name() if cuda else device,
+        "readout_dtype": readout_dtype,
+        "dataset_revision": REVISION,
         "torch": torch.__version__,
         "memory": {
             "torso_weight_bytes": weights,

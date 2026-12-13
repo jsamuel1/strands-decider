@@ -107,6 +107,10 @@ def _probs(answers):
 
 def test_used_linears_leave_out_what_kv_shared_layers_lack(checkpoint):
     model = StrandsDeciderModel.load(checkpoint)
+    assert next(model.head.parameters()).dtype == torch.float32
+    control = quantize.load(checkpoint, "cpu")
+    assert next(control.head.parameters()).dtype == torch.bfloat16
+    assert torch.equal(control.head.proj.weight.float(), model.head.proj.weight)
     used = quantize.used_linears(model)
     assert used == runtime.decoder_linears(model.torso)
     for i in (2, 3):  # KV-shared: transformers builds no k_proj or v_proj
@@ -151,6 +155,8 @@ def test_quantize_then_serve_and_evaluate(checkpoint, tmp_path):
         assert torch.allclose(served["per-forward"], served["dequantized"], atol=2e-3)
         assert not torch.allclose(served["per-forward"], _probs(base.answers), atol=1e-6)
         model = StrandsDeciderModel.load(path)
+        assert next(model.head.parameters()).dtype == torch.bfloat16
+        assert model.head(torch.ones(1, 64), 2).dtype == torch.float32
         assert isinstance(
             model.torso.get_submodule(config["layers"][0]),
             (runtime.CPTCLinear, runtime.IntGroupLinear),

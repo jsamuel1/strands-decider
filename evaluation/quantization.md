@@ -1,100 +1,60 @@
-# Quantizing the v2 torso
+# Quantizing the Decider v2 decoder
 
-The decoder's `nn.Linear` layers of a released v2 checkpoint, quantized in place, measured
-against the bf16 checkpoint. The readout, the norms and the embeddings stay in bf16, and the
-temperature is refitted after each step. Decider v2 reports calibrated probabilities, so
-calibration error is the guard; accuracy is the second one.
+**Status: no E4B quality or GPU memory result yet.** No quantized variant has passed or failed the guard. Keep the released bf16 model as the control; do not select a production quantizer from bit width or CPU fixture results.
 
-Code:
-- [`training/quantize.py`](../training/quantize.py) writes a quantized checkpoint.
-- [`strands_decider/quant`](../src/strands_decider/quant) holds the formats and their layers.
-- `StrandsDeciderModel.load(path, quant_mode=...)` and `strands-decider serve` load a quantized
-  checkpoint.
-- [`evaluation/quant_bench.py`](quant_bench.py) measures one checkpoint.
+## What is being compared
 
-## Setup
+- **Checkpoint:** [`StrandsAgents/strands-decider-E4B-gemma4-v2-2611` at `1717bca`](https://huggingface.co/StrandsAgents/strands-decider-E4B-gemma4-v2-2611/tree/1717bca732ba4ef8c8c531fbc9875fafaf858811). Start with E4B; a 26B-A4B follow-up depends on this result. Quantize the already-merged release, not an adapter directory. Leave readout, norms, embeddings and non-decoder towers out of every conversion. The bf16 baseline and every variant use a bf16 projection; soft-cap, temperature and normalization use float32.
+- **Layer scope:** the E4B safetensors header has 378 decoder-block weight matrices (4,000,317,440 elements), including key/value projections in KV-sharing blocks. This is a **file count**, not a count of executed linears. [`used_linears`](../training/quantize.py) selects the decoder's `nn.Linear` modules and skips shared K/V projections. Read the converted count from the run's `quantized_layers`.
+- **Quality data:** [Typed Decisions at `e6596057`](https://huggingface.co/datasets/LocalLLaMA/typed-decisions/tree/e65960574d6012a7d4bdb87bf624ad4c9f9ae5f1), train for fitting temperature (1,200 cases, 6,000 decisions); test for scoring (400 cases, 2,000 decisions). Checked the pinned Parquet files: no shared case ID or canonical JSON state. Each case has five questions. Record the actual row counts from `run`; the evaluator filters prompts above the model's length limit.
+- **Quantizer data:** 2,048 synthetic training examples drawn with a fixed seed from `data/synthetic/{generated_v16,generated_v18,adequacy_gen,flips_v20}.jsonl` for the Hessian and GPTQ activation statistics. Test labels do not fit the quantizer or temperature. Once used to choose variants, this test set is a selection benchmark, not an independent final test of the winner.
 
-- **Checkpoint**: `StrandsAgents/strands-decider-E4B-gemma4-v2-2611`, the operator's choice,
-  with the 26B-A4B MoE after it. The release is already merged: it ships `model.safetensors`,
-  `readout.safetensors` and `decision_config.json`, with no `lora/` and no `head.safetensors`.
-  So "merge the LoRA first" has nothing left to do here.
-- **Layers**: the decoder linears the model runs. In E4B's 18 KV-shared layers, `k_proj` and
-  `v_proj` are built but never called, so they are left out. The expected count is 342 of the
-  378 2-D decoder weights; the host run confirms it.
-- **Data**, all disjoint:
-  - Evaluation: Typed Decisions (`LocalLLaMA/typed-decisions` at `e6596057`, Apache-2.0),
-    the test split of 400 cases and 2,000 decisions.
-  - Temperature refit: its train split, 1,200 cases and 6,000 decisions.
-  - Hessians and GPTQ's X^T X: 2,048 rows of the committed synthetic Examples
-    (`data/synthetic/generated_v16.jsonl`, `generated_v18.jsonl`, `adequacy_gen.jsonl`,
-    `flips_v20.jsonl`).
-- **Pre / post recalibration**: "pre" uses the shipped temperature (1.4052 for E4B). "Post"
-  uses a temperature fitted by NLL on the refit split, as `training.evaluate calibrate` fits
-  a v2 checkpoint. The bf16 baseline gets the same refit, so every comparison is post
-  against post and pre against pre.
-- **Metrics** (`quant_bench run`, then `compare` against the baseline):
-  - ECE as `training.evaluate` computes it: 10 bins, on the confidence the server reports.
-  - Accuracy against the gold argmax, NLL, KL from gold, Brier, and ECE of the top
-    probability (the benchmark scorer's).
-  - KL(bf16 ‖ variant) per decision.
-  - Torso weight bytes resident on the GPU, peak CUDA memory while evaluating, and the
-    quantized layers' bytes on disk.
-  - p50 and p95 latency of a single-case request through `SystemOneEngine.ask`.
-- **Runtimes**: `per-forward` keeps the stored codes on the GPU and decodes each weight
-  inside the forward, so the memory saving is real at inference and the decode costs time.
-  `dequantized` decodes once at load, so it saves disk only. Each row of the log names the
-  runtime it used. There is no fused CPTC kernel; the per-forward decode is plain PyTorch.
-- **Serving**: a quantized checkpoint is a model checkpoint with a `quant/` folder, so
-  `strands-decider serve <dir>` serves it as it is. The Transformers backend installs the
-  quantized layers at load, in the per-forward runtime; `load_decision_engine(...,
-  quant_mode="dequantized")` selects the other one. `StrandsDeciderModel.load(path,
-  quant_mode=...)` is the evaluation path. In `training/tests/test_quantize.py` the two paths
-  give the same answers, and per-forward matches dequantized to within 2e-3.
+## Run and freeze the guard
 
-## Guard
+From the checkout with the `train` and `quant` extras installed, set `CK` to the pinned snapshot directory. For each model directory this command fits on train, scores the same test logits at the shipped and refitted temperatures, and measures single-request serving latency:
 
-The guard is fixed before the first quantized run and does not change during the climb.
-bf16 evaluation is deterministic, so the baseline's run-to-run noise is checked (three runs,
-identical outputs expected) rather than assumed. Sampling noise comes from a cluster
-bootstrap over the 400 test cases (2,000 resamples), paired with the baseline.
+```bash
+python -m evaluation.quant_bench run "$CK" --device cuda --batch-size 16 --out bf16-r1
+```
 
-A variant **passes** when both hold, post-recalibration:
+Run this in three fresh processes (`bf16-r1`, `bf16-r2`, `bf16-r3`) on the same GPU model, software stack, batch size and splits. Use `python -m evaluation.quant_bench compare bf16-r1 bf16-r2 bf16-r3` to check repeat differences and the case-cluster bootstrap. Record the three `result.json` summaries and the following **numerical bounds before running the first quantized E4B checkpoint**:
 
-1. ECE ≤ ECE(bf16) + max(0.010, 2·SE), where SE is the bootstrap standard error of bf16's ECE.
-2. Accuracy ≥ accuracy(bf16) − max(0.010, 2·SE_Δ), where SE_Δ is the bootstrap standard
-   error of the paired accuracy difference.
+- `ECE_max = ECE_r1 + max(0.010, repeat_range_ECE, 2 × baseline_ece_se)`. ECE is [`training.evaluate`'s 10-bin server-confidence ECE](../training/evaluate.py), not ECE of the top probability. The bootstrap resamples cases, not individual questions (2,000 draws).
+- `accuracy_min = accuracy_r1 − max(0.010, repeat_range_accuracy, 2 × max(repeat_d_accuracy_se))`. Both ranges are max minus min across the **bf16** post-refit scores; both paired SEs are from **bf16 vs bf16**. Never use a variant's SE to widen its own tolerance.
+- Pass only if both post-refit bounds hold on the same decisions. Keep a passing variant only if its **serving allocated bytes after load** are lower than the best retained model's. Report serving peak separately: a transient dequantization buffer can erase some or all of the resident saving.
 
-The floor of 0.010 is about a third of the 31B card's ECE of 0.033. Without the floor, a
-very small SE would turn noise into failures. A variant is **kept** when it passes and uses
-less resident memory than the best kept variant so far.
+**Frozen numeric bounds: unavailable.** No full GPU baseline repeats yet. The 0.010 floor is an absolute tolerance (one percentage point), not observed noise.
 
-Numbers from the baseline (filled in before the first quantized run): ECE(bf16) = _,
-SE = _, SE_Δ = _, so the ECE bound is _ and the accuracy bound is _.
+Run order after freezing: CPTC K=4, CPTC K=3, torchao weight-only FP8, groupwise 4-bit GPTQ. Use [`training.quantize`](../training/quantize.py) to create each checkpoint, then the same `quant_bench run` command with its directory and a fresh `--out`. `--write-temperature` persists the refitted scalar to the variant's own config for serving; don't overwrite the original control. `quant_bench compare bf16-r1 <out>` adds paired differences and KL(bf16 ‖ variant). Test layer exclusions, mixed bit widths or refit size only as separately logged variants under the same bounds.
 
-## Results
+`StrandsDeciderModel.load(path)` installs `quant/` layers in the merged model. `strands-decider serve <path>` loads the same format. The PyTorch `per-forward` path stores packed codes and temporarily decodes each weight during its forward; `quant_mode="dequantized"` materializes bf16 weights at load. Neither is a fused kernel. `quant_disk_bytes` counts the packed weights file only: these checkpoint directories **also need the linked original model files**. It is not a standalone footprint or a measurement of GPU savings. Serving latency is p50/p95 across 30 single-case requests after three warm-ups, separate from batched evaluation throughput.
 
-| # | variant | runtime | torso GPU bytes | peak | disk (quant) | ECE pre | ECE post | acc post | KL to bf16 | p50 / p95 s | verdict | reason |
-|---|---------|---------|-----------------|------|--------------|---------|----------|----------|------------|-------------|---------|--------|
-| 0 | bf16 | — | | | — | | | | 0 | | baseline | |
+## E4B results log
 
-## Deviations from the papers
+Dashes mean **not measured**, not zero. Memory columns are serving allocated after load / peak allocated; both are allocator measurements, not total board VRAM. Accuracy and ECE are reported before / after the refit.
 
-| What | Paper | Here | Why |
-|------|-------|------|-----|
-| CPTC table entries | E2M5 | fp32 | No E2M5 kernel; the fp32 table bounds what the code can reach. |
-| CPTC scale | per-matrix (YAQA's `Wscale`) | the same, loading factor 0.9 | As the paper's recipe. |
-| Hessian loss | next-token KL to the bf16 model | decision-readout NLL of a label sampled from the model (true Fisher) | The model answers through its readout, not by generating tokens. |
-| Hessian sequences | 65,536 | 2,048 | The YAQA paper reports 2K as enough. |
-| Trellis | L=16, Q=6, T=256 | the same, Table 6 pairs | Keff 3.93 at K=4 on Gaussian samples (CPU check). |
+| Variant | Runtime | Resident / peak bytes | Quant file bytes | ECE pre / post | Accuracy pre / post | p50 / p95 s | Decision and reason |
+|---|---|---|---|---|---|---|---|
+| bf16 merged | bf16 | — | n/a | — | — | — | Baseline blocked: no GPU allocation. |
+| CPTC 4-bit | PyTorch per-forward | — | — | — | — | — | Not run: baseline and fixed bounds missing. |
+| CPTC 3-bit | PyTorch per-forward | — | — | — | — | — | Not run: same blocker. |
+| FP8 | torchao | — | n/a (convert at load) | — | — | — | Not run: same blocker. |
+| GPTQ 4-bit | PyTorch per-forward | — | — | — | — | — | Not run: same blocker. |
 
-## Pasted claims
+Hardware blocker: the local host reports zero CUDA devices. On December 12, 2026 EC2 returned `InsufficientInstanceCapacity` for the selected `g7e.12xlarge` in us-west-2 and us-east-1; another attempt on December 13 returned the same error in all seven offered AZs with default subnets tested (2a/2b/2c/2d in us-west-2; 1a/1c/1d in us-east-1), and again with EC2 choosing placement in each region. This is a placement failure, not an OOM, a quality failure, or a missing checkpoint. Small CPU fixture tests validate format and load behavior only. Neither inference-time savings nor a disk-only saving for the complete E4B checkpoint has been measured.
 
-| Claim | Status | Evidence |
-|-------|--------|----------|
-| `StrandsDeciderModel` wraps a Gemma 4 backbone, a PEFT LoRA adapter (`lora/`) and a readout head (`head.safetensors`) | **Does not hold for released v2.** The backbone part holds; the release is merged, with `readout.safetensors`. | The Hub file list of `strands-decider-E4B-gemma4-v2-2611` |
-| `python -m training.evaluate calibrate <dir> --data <rows> ` writes a temperature into `decision_config.json` | **Holds.** It needs `--split calib` and writes only the global temperature for v2. | `training/evaluate.py`, `calibrate_checkpoint` |
-| FP8 over "205 linear layers" | **The count does not hold for E4B**: 342 used decoder linears (378 built). The ECE shift of 0.006–0.015 is pending. | `used_linears` on the host |
-| 4-bit AWQ/GPTQ saves 70–75% vs bf16 | **Holds for the linear bytes only.** E4B has 4.0B decoder-linear parameters and 4.0B others (2.8B per-layer embeddings), so 4-bit linears save about 37% of the whole model. | Parameter count of the checkpoint |
-| More drift on E2B/E4B than 12B/31B | Not checked: only E4B (then 26B-A4B) is in scope. | |
-| CPTC within 0.07 bits of ideal at 4-bit | **Holds** on Gaussian samples: Keff 3.93 at L=16, K=4. | `tests/test_quant.py`, card evidence |
-| CPTC needs custom CUDA/Triton dequantization kernels | **Holds for speed, not for correctness.** The decode is two multiplies and a 127-entry table lookup, and runs here in plain PyTorch inside each forward. | `strands_decider/quant/runtime.py` |
+## Claims checked
+
+| Claim | Finding |
+|---|---|
+| Gemma 4 + `lora/` + `head.safetensors` | **Partly holds.** The E4B v2 release has a Gemma 4 backbone, merged model weights and a bf16 `readout.safetensors`; there is no adapter directory to merge a second time. See the pinned checkpoint and [`training/export_v2.py`](../training/export_v2.py). |
+| `python -m training.evaluate calibrate <dir> --data <rows>` | **Holds.** For v2 it writes the global `temperature` into `decision_config.json`. `--split calib` is the CLI default, not a required extra flag. The benchmark uses the same fitter with an explicit, separate train split. |
+| CPTC is within 0.07 bits of ideal and has the lowest KL | **Scoped paper result.** [Computed Permutation Trellis Coding, Muhammed Fatih Balın](https://huggingface.co/papers/2611.22019), [paper](https://arxiv.org/pdf/2611.22019): 3.93 effective bits on a Gaussian source at K=4, L=16. Lower KL than the tested QTIP codebooks on Llama 3.1 8B/70B Instruct is not a KL, ECE or accuracy result on Gemma. No author encoder/kernel link found on the paper page or in the paper. |
+| Latest Neuron SDK includes CPTC | **Compiler names found; no usable public path identified.** AWS lists [Neuron 2.34.0, November 30, 2026](https://github.com/aws-neuron/aws-neuron-sdk/blob/300fb9d1dc0ec63a53a0ff94cccb2cbb44a92592/about-neuron/whats-new.rst). In the inspected [Neuron wheels](https://pip.repos.neuron.amazonaws.com/), `neuronx-cc` 2.29.16866.0 contains `Dtype CPTC1`…`CPTC7` and `DequantFmt CPTC` in `neuronxcc/starfish/lib/libwalrus.so`. These names are not an encoder, supported API, or runnable kernel. No exposed encoder or dequantization path was found in the inspected SDK/compiler/NKI sources and packages. |
+| Needs custom GPU kernels unless on Trainium 4 | **Not for correctness.** Plain PyTorch can encode and decode the format. The paper's GPU timing used fused kernels; its Trn4 encoder timing was cycle-level simulation, not a silicon run. The inspected Neuron compiler exposes Trn1–3 targets; the local host has no Neuron device. GPU port throughput and the benefit of fusion on E4B remain unmeasured. |
+| CPTC saves 75–80%; AWQ/GPTQ saves 70–75% | **Not verified for the model.** Ignoring metadata, 4 bits instead of 16 saves 75% of the *coded values*; 3 bits saves 81.25%. Embeddings, readout, other weights, allocator overhead and decode temporaries do not scale by those ratios. |
+| FP8 on 205 linears shifts ECE by 0.006–0.015; smaller models drift more | **Unverified.** The file inventory is not 205 executed linears. Neither the ECE interval nor a cross-size ordering follows from the paper or CPU tests. |
+
+### Port differences relevant to interpretation
+
+The port uses a float32 reconstruction table rather than E2M5, two-sided randomized Hadamard conditioning, one scale per matrix, and a decision-readout Fisher (sampled-label NLL) rather than a next-token loss. Defaults target L=16, Q=6, T=256 and the paper's coefficient pairs, with fewer Lloyd samples and rounds. The earlier CPU Gaussian checks at L=8, 10 and 12 were format checks, not a reproduction of the L=16 paper number. See [`quant/cptc.py`](../src/strands_decider/quant/cptc.py) and [`training/quantize.py`](../training/quantize.py) for the recipe.

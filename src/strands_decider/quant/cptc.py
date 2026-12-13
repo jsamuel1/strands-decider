@@ -9,8 +9,7 @@ Only the low L bits of the window carry information, because the coefficients en
 zeros: L is the trellis depth. The encoder is a Viterbi search over the 2**L states for the walk
 with the lowest squared error, run twice per block so the walk closes into a cycle (Appendix A.1).
 
-This module is a reference implementation in PyTorch: correct, and fast enough to quantize a
-model on one GPU, but with none of the paper's fused kernels.
+This module is a PyTorch reference implementation. It does not include the paper's fused kernels.
 """
 
 from __future__ import annotations

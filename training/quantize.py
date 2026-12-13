@@ -104,7 +104,11 @@ def write_quant(out: str, config: dict[str, Any], tensors: dict[str, torch.Tenso
 
 
 def load(checkpoint: str, device: str) -> StrandsDeciderModel:
-    model = StrandsDeciderModel.load(checkpoint)
+    from strands_decider.quant.runtime import is_quantized
+
+    if is_quantized(checkpoint):
+        raise ValueError("quantization requires the original merged v2 checkpoint")
+    model = StrandsDeciderModel.load(checkpoint, bf16_readout=True)
     return model.to(device).eval()
 
 
