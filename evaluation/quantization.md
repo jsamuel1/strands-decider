@@ -35,20 +35,24 @@ Dashes mean **not measured**, not zero. Memory columns are serving allocated aft
 
 | Variant | Runtime | Resident / peak bytes | Quant file bytes | ECE pre / post | Accuracy pre / post | p50 / p95 s | Decision and reason |
 |---|---|---|---|---|---|---|---|
-| bf16 merged | bf16 | — | n/a | — | — | — | Baseline blocked: no GPU allocation. |
+| bf16 merged | bf16 | — | n/a | — | — | — | Baseline blocked: no usable GPU host. |
 | CPTC 4-bit | PyTorch per-forward | — | — | — | — | — | Not run: baseline and fixed bounds missing. |
 | CPTC 3-bit | PyTorch per-forward | — | — | — | — | — | Not run: same blocker. |
 | FP8 | torchao | — | n/a (convert at load) | — | — | — | Not run: same blocker. |
 | GPTQ 4-bit | PyTorch per-forward | — | — | — | — | — | Not run: same blocker. |
 
-Hardware blocker: the local host reports zero CUDA devices, and EC2 has returned `InsufficientInstanceCapacity` for every On-Demand launch attempted:
+Hardware blocker: the local host reports zero CUDA devices, and no EC2 launch has produced a usable GPU host:
 
-| Date (UTC) | Instance | Where |
-|---|---|---|
-| 2026-12-12, 2026-12-13 | `g7e.12xlarge` | us-west-2a/b/c/d; us-east-1a/c/d; and each region with no zone named |
-| 2026-12-25 | `g7e.8xlarge` | us-west-2a/b/c/d |
+| Date (UTC) | Instance | Where | Result |
+|---|---|---|---|
+| 2026-12-12, 2026-12-13 | `g7e.12xlarge` | us-west-2a/b/c/d; us-east-1a/c/d; and each region with no zone named | `InsufficientInstanceCapacity` |
+| 2026-12-25 | `g7e.8xlarge` | us-west-2a/b/c/d | `InsufficientInstanceCapacity` |
+| 2026-12-25 | `p5.4xlarge` | us-west-2a/b/c/d | `InsufficientInstanceCapacity` |
+| 2026-12-25 | `g7.8xlarge` (32 GB) | us-west-2a | Launched, but no measurement ran: the host could not reach the internet or S3 |
 
-This is a placement failure, not an OOM, a quality failure, or a missing checkpoint. It blocks every E4B step from the bf16 baseline on. Small CPU fixture tests validate format and load behavior only. Neither inference-time savings nor a disk-only saving for the complete E4B checkpoint has been measured.
+The `g7.8xlarge` sat in a public subnet of an account whose VPC Block Public Access is `block-ingress`, and its route table had no S3 endpoint route, so neither the packages nor the checkpoint could be copied to it. Check that a host in the target subnet can reach PyPI, Hugging Face and S3, or has another copy path, before paying for a GPU.
+
+These are placement and network failures, not an OOM, a quality failure, or a missing checkpoint. It blocks every E4B step from the bf16 baseline on. Small CPU fixture tests validate format and load behavior only. Neither inference-time savings nor a disk-only saving for the complete E4B checkpoint has been measured.
 
 ## Claims checked
 
