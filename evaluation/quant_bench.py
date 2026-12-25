@@ -35,6 +35,7 @@ Needs pyarrow (the `train` extra installs it with datasets). Results: evaluation
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
@@ -147,9 +148,16 @@ def kl(p: list[float], q: list[float]) -> float:
     return sum(a * math.log(a / max(b, 1e-12)) for a, b in zip(p, q, strict=True) if a > 0)
 
 
+def _tensor_bytes(t: torch.Tensor) -> int:
+    """Bytes a tensor holds. A torchao weight reports its original dtype: count what is inside."""
+    flatten = getattr(t, "__tensor_flatten__", None)
+    if flatten is None:
+        return t.numel() * t.element_size()
+    return sum(_tensor_bytes(getattr(t, name)) for name in flatten()[0])
+
+
 def _weight_bytes(module: torch.nn.Module) -> int:
-    tensors = [*module.parameters(), *module.buffers()]
-    return sum(t.numel() * t.element_size() for t in tensors)
+    return sum(_tensor_bytes(t) for t in [*module.parameters(), *module.buffers()])
 
 
 def _sync(device: str) -> None:
@@ -166,6 +174,7 @@ def latency(
     from strands_decider.core import Request
     from strands_decider.decision import load_decision_engine
 
+    gc.collect()  # torchao weights sit in reference cycles: free the evaluated model for real
     if device.startswith("cuda"):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()

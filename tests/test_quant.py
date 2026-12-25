@@ -347,3 +347,13 @@ def test_top_ece_and_kl():
     assert quant_bench.top_ece([(0.95, False)] * 4) == pytest.approx(0.95)
     assert quant_bench.kl([0.5, 0.5], [0.5, 0.5]) == 0
     assert quant_bench.kl([1.0, 0.0], [0.5, 0.5]) == pytest.approx(math.log(2))
+
+
+def test_weight_bytes_count_what_an_fp8_weight_holds():
+    import quant_bench
+
+    torchao = pytest.importorskip("torchao.quantization")
+    lin = torch.nn.Sequential(torch.nn.Linear(64, 32, bias=False, dtype=torch.bfloat16))
+    assert quant_bench._weight_bytes(lin) == 64 * 32 * 2
+    torchao.quantize_(lin, torchao.Float8WeightOnlyConfig())
+    assert 64 * 32 <= quant_bench._weight_bytes(lin) < 64 * 32 * 1.2
