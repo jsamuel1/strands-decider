@@ -23,7 +23,14 @@ Run this in three fresh processes (`bf16-r1`, `bf16-r2`, `bf16-r3`) on the same 
 - `accuracy_min = accuracy_r1 − max(0.010, repeat_range_accuracy, 2 × max(repeat_d_accuracy_se))`. Both ranges are max minus min across the **bf16** post-refit scores; both paired SEs are from **bf16 vs bf16**. Never use a variant's SE to widen its own tolerance.
 - Pass only if both post-refit bounds hold on the same decisions. Keep a passing variant only if its **serving allocated bytes after load** are lower than the best retained model's. Report serving peak separately: a transient dequantization buffer can erase some or all of the resident saving.
 
-**Frozen numeric bounds: unavailable.** No full GPU baseline repeats yet. The 0.010 floor is an absolute tolerance (one percentage point), not observed noise.
+**Frozen numeric bounds (2026-12-25 23:04:45 UTC, before any quantized E4B checkpoint was made):**
+
+| | bf16 r1 / r2 / r3, post refit | Floor | Repeat range | 2 × SE | Bound |
+|---|---|---|---|---|---|
+| ECE | 0.0739 / 0.0739 / 0.0739 | 0.010 | 0 | **0.0165** | **ECE ≤ 0.0904** |
+| Accuracy | 0.7420 / 0.7420 / 0.7420 | **0.010** | 0 | 0 | **accuracy ≥ 0.7320** |
+
+The three runs gave identical scores, so there is no run-to-run noise to widen a bound: the ECE margin comes from which cases are in the test set (the bootstrap), and the accuracy margin is the 0.010 floor, an absolute tolerance rather than observed noise. As an outside check, the bf16 top-probability ECE at the shipped temperature is 0.0278, the 2.8-point gap that the model card reports.
 
 Run order after freezing: CPTC K=4, CPTC K=3, torchao weight-only FP8, groupwise 4-bit GPTQ. Use [`training.quantize`](../training/quantize.py) to create each checkpoint, then the same `quant_bench run` command with its directory and a fresh `--out`. `--write-temperature` persists the refitted scalar to the variant's own config for serving; don't overwrite the original control. `quant_bench compare bf16-r1 <out>` adds paired differences and KL(bf16 ‖ variant). Test layer exclusions, mixed bit widths or refit size only as separately logged variants under the same bounds.
 
