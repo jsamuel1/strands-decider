@@ -31,14 +31,17 @@ them. Tables are generated once per (L, K) on Gaussian samples and stored with t
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import time
 import zlib
+from collections.abc import Iterable
 from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 import typer
 from safetensors.torch import save_file
 
@@ -165,6 +168,15 @@ class _Taps:
             h.remove()
 
 
+def _recompute(blocks: Iterable[nn.Module]) -> None:
+    """Rerun these decoder blocks in the backward pass instead of storing their activations. Only
+    for blocks without taps: a tapped layer's forward hook must see each sequence once."""
+    for block in blocks:
+        block.forward = functools.partial(
+            torch.utils.checkpoint.checkpoint, block.forward, use_reentrant=False
+        )
+
+
 @app.command("hessians")
 def hessians_cmd(
     checkpoint: str = typer.Argument(...),
@@ -200,6 +212,7 @@ def hessians_cmd(
         train=False,
     )
     taps = _Taps(layers)
+    _recompute(list(model.torso.get_submodule("layers").children())[last:])
     gen = torch.Generator(device=device).manual_seed(seed)
     t0, done = time.time(), 0
     for ex in examples:

@@ -169,6 +169,25 @@ def test_quantize_then_serve_and_evaluate(checkpoint, tmp_path):
         )
 
 
+def test_hessians_of_a_layer_range_equal_the_whole_pass(checkpoint, tmp_path):
+    """A range recomputes the blocks after it; layer 1's keys and values feed the shared ones."""
+    from safetensors.torch import load_file
+
+    rows = _rows(tmp_path / "rows.jsonl")
+    for out, span in (("all", ""), ("part", "0:2")):
+        args = ["hessians", checkpoint, "--data", rows, "--out", str(tmp_path / out), "--n", "4",
+                "--device", "cpu", "--layers", span]  # fmt: skip
+        res = CliRunner().invoke(quantize.app, args)
+        assert res.exit_code == 0, res.output
+    assert not (tmp_path / "part" / "layer2.safetensors").exists()
+    for i in (0, 1):
+        a, b = (load_file(tmp_path / d / f"layer{i}.safetensors") for d in ("all", "part"))
+        assert a.keys() == b.keys()
+        for k in a:
+            assert a[k].abs().sum() > 0
+            assert torch.allclose(a[k], b[k], rtol=1e-3, atol=float(a[k].abs().max()) * 1e-5), k
+
+
 def test_shards_merge_to_the_unsharded_run(checkpoint, tmp_path):
     from safetensors.torch import load_file
 
