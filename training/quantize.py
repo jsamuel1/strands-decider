@@ -239,14 +239,17 @@ def hessians_cmd(
             print(f"[hessians] {done}/{len(examples)} {time.time() - t0:.0f}s", flush=True)
     taps.close()
     os.makedirs(out, exist_ok=True)
-    by_index: dict[str, dict[str, torch.Tensor]] = {}
+    by_index: dict[str, list[str]] = {}
     for name in layers:
-        t = by_index.setdefault(name.split(".")[1], {})
-        t[f"{name}.h_in"] = taps.h_in[name] / done
-        t[f"{name}.h_out"] = taps.h_out[name] / done
-        t[f"{name}.xtx"] = taps.xtx[name] / max(taps.tokens, 1)
-    for idx, t in by_index.items():
-        save_file({k: v.cpu() for k, v in t.items()}, os.path.join(out, f"layer{idx}.safetensors"))
+        by_index.setdefault(name.split(".")[1], []).append(name)
+    for idx, names in by_index.items():
+        # Scaled in place, then moved off the device: the factors fill it, a second copy may not fit.
+        t = {}
+        for name in names:
+            t[f"{name}.h_in"] = taps.h_in.pop(name).div_(done).cpu()
+            t[f"{name}.h_out"] = taps.h_out.pop(name).div_(done).cpu()
+            t[f"{name}.xtx"] = taps.xtx.pop(name).div_(max(taps.tokens, 1)).cpu()
+        save_file(t, os.path.join(out, f"layer{idx}.safetensors"))
     meta = {
         "checkpoint": checkpoint,
         "data": data,
