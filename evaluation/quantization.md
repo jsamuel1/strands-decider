@@ -41,7 +41,14 @@ Dashes mean **not measured**, not zero. Memory columns are serving allocated aft
 | FP8 | torchao | — | n/a (convert at load) | — | — | — | Not run: same blocker. |
 | GPTQ 4-bit | PyTorch per-forward | — | — | — | — | — | Not run: same blocker. |
 
-Hardware blocker: the local host reports zero CUDA devices. On December 12, 2026 EC2 returned `InsufficientInstanceCapacity` for the selected `g7e.12xlarge` in us-west-2 and us-east-1; another attempt on December 13 returned the same error in all seven offered AZs with default subnets tested (2a/2b/2c/2d in us-west-2; 1a/1c/1d in us-east-1), and again with EC2 choosing placement in each region. This is a placement failure, not an OOM, a quality failure, or a missing checkpoint. Small CPU fixture tests validate format and load behavior only. Neither inference-time savings nor a disk-only saving for the complete E4B checkpoint has been measured.
+Hardware blocker: the local host reports zero CUDA devices, and EC2 has returned `InsufficientInstanceCapacity` for every On-Demand launch attempted:
+
+| Date (UTC) | Instance | Where |
+|---|---|---|
+| 2026-12-12, 2026-12-13 | `g7e.12xlarge` | us-west-2a/b/c/d; us-east-1a/c/d; and each region with no zone named |
+| 2026-12-25 | `g7e.8xlarge` | us-west-2a/b/c/d |
+
+This is a placement failure, not an OOM, a quality failure, or a missing checkpoint. It blocks every E4B step from the bf16 baseline on. Small CPU fixture tests validate format and load behavior only. Neither inference-time savings nor a disk-only saving for the complete E4B checkpoint has been measured.
 
 ## Claims checked
 
@@ -57,4 +64,4 @@ Hardware blocker: the local host reports zero CUDA devices. On December 12, 2026
 
 ### Port differences relevant to interpretation
 
-The port uses a float32 reconstruction table rather than E2M5, two-sided randomized Hadamard conditioning, one scale per matrix, and a decision-readout Fisher (sampled-label NLL) rather than a next-token loss. Defaults target L=16, Q=6, T=256 and the paper's coefficient pairs, with fewer Lloyd samples and rounds. The earlier CPU Gaussian checks at L=8, 10 and 12 were format checks, not a reproduction of the L=16 paper number. See [`quant/cptc.py`](../src/strands_decider/quant/cptc.py) and [`training/quantize.py`](../training/quantize.py) for the recipe.
+The port uses a float32 reconstruction table rather than E2M5, two-sided randomized Hadamard conditioning, one scale per matrix, and a decision-readout Fisher (sampled-label NLL) rather than a next-token loss. Defaults target L=16, Q=6, T=256 and the paper's coefficient pairs, with fewer Lloyd samples and rounds. The earlier CPU Gaussian checks at L=8, 10 and 12 were format checks, not a reproduction of the L=16 paper number. The encoder keeps one cost per group of 2^K predecessor states and, on CUDA, compiles the trellis step with `torch.compile`; on CPU its codes are bit-identical to the direct Viterbi search, compiled or not, at L=16 for K=4 and K=3. Its GPU speed is unmeasured. See [`quant/cptc.py`](../src/strands_decider/quant/cptc.py) and [`training/quantize.py`](../training/quantize.py) for the recipe.
