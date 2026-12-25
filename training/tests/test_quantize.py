@@ -22,7 +22,7 @@ from typer.testing import CliRunner  # noqa: E402
 from strands_decider import core, quant  # noqa: E402
 from strands_decider.core import Request  # noqa: E402
 from strands_decider.decision import load_decision_engine  # noqa: E402
-from strands_decider.modeling import StrandsDeciderModel  # noqa: E402
+from strands_decider.modeling import HostEmbedding, StrandsDeciderModel  # noqa: E402
 from strands_decider.quant import runtime  # noqa: E402
 from training import quantize  # noqa: E402
 from training.data.format import Example  # noqa: E402
@@ -111,6 +111,9 @@ def test_used_linears_leave_out_what_kv_shared_layers_lack(checkpoint):
     control = quantize.load(checkpoint, "cpu")
     assert next(control.head.parameters()).dtype == torch.bfloat16
     assert torch.equal(control.head.proj.weight.float(), model.head.proj.weight)
+    # Quantizing keeps the per-layer embedding table off the GPU; the default load does not.
+    assert isinstance(control.torso.embed_tokens_per_layer, HostEmbedding)
+    assert not isinstance(model.torso.embed_tokens_per_layer, HostEmbedding)
     used = quantize.used_linears(model)
     assert used == runtime.decoder_linears(model.torso)
     for i in (2, 3):  # KV-shared: transformers builds no k_proj or v_proj

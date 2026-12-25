@@ -108,7 +108,8 @@ def load(checkpoint: str, device: str) -> StrandsDeciderModel:
 
     if is_quantized(checkpoint):
         raise ValueError("quantization requires the original merged v2 checkpoint")
-    model = StrandsDeciderModel.load(checkpoint, bf16_readout=True)
+    # The per-layer embedding table is only looked up here; host memory leaves the GPU to H.
+    model = StrandsDeciderModel.load(checkpoint, bf16_readout=True, host_embeddings=True)
     return model.to(device).eval()
 
 

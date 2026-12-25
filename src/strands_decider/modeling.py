@@ -761,6 +761,7 @@ class StrandsDeciderModel(nn.Module):
                 max_length=decision.max_length_validated,
                 temperature=decision.temperature,
                 use_lora=False,
+                host_embeddings=bool(host_embeddings),
             )
             model = cls.from_pretrained_base(
                 config, device_map=device_map, attn_implementation=attn_implementation
