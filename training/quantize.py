@@ -194,6 +194,8 @@ def hessians_cmd(
     pass sees the same sequences and the same sampled labels."""
     import random
 
+    # TF32 products: their error is far below the 1% damping that rounding adds to H.
+    torch.set_float32_matmul_precision("high")
     model = load(checkpoint, device)
     for p in model.parameters():
         p.requires_grad_(False)
