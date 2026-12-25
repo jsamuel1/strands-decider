@@ -14,8 +14,10 @@ This module is a PyTorch reference implementation. It does not include the paper
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -159,51 +161,93 @@ def decode(words: torch.Tensor, code: Code) -> torch.Tensor:
 # ---------------------------------------------------------------- encoder
 
 
+def _advance(
+    best: torch.Tensor, w: torch.Tensor, sv: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """len(w[0]) trellis steps. `best` [B, 2**(L-K)] is the lowest cost of a walk into each group
+    of states that share their low L-K bits, `w` [B, n] the next n values and `sv` [2**(L-K),
+    2**K] the state values, successors' groups first. Returns the next `best` and the arg of each
+    minimum [n, B, 2**(L-K)]. The 2**L costs are an intermediate only, so a compiler can fuse a
+    step into one kernel that never writes them to memory."""
+    b, (low, fan) = w.shape[0], sv.shape
+    args = []
+    for i in range(w.shape[1]):
+        # State s = (p << K) | u costs its own error plus best[s & mask]: `best`, 2**K times over.
+        into = best.unsqueeze(1).expand(b, fan, low).reshape(b, low, fan)
+        best, arg = ((w[:, i, None, None] - sv) ** 2 + into).min(dim=-1)
+        args.append(arg.to(torch.uint8))
+    return best, torch.stack(args)
+
+
+def _retrace(
+    s: torch.Tensor, back: torch.Tensor, mask: int, bits: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The states [B, n] before state s [B], from the n steps' args `back` [n, B, 2**(L-K)]."""
+    walk = []
+    for i in range(back.shape[0] - 1, -1, -1):
+        p = s & mask
+        s = (p << bits) | back[i].gather(1, p.unsqueeze(1)).squeeze(1).long()
+        walk.append(s)
+    return s, torch.stack(walk[::-1], dim=1)
+
+
+STEPS = 16  # trellis steps per compiled call
+
+
+@functools.cache
+def _compiled() -> tuple[Any, Any]:
+    return torch.compile(_advance, dynamic=True), torch.compile(_retrace, dynamic=True)
+
+
 def _viterbi(
     w: torch.Tensor,
     states: torch.Tensor,
     depth: int,
     bits: int,
     start: torch.Tensor | None,
+    *,
+    compiled: bool = False,
 ) -> torch.Tensor:
     """The lowest-error state walk s_0 .. s_{T-1} for values w [B, T], with s_t the L bits of
     the stream from bit t*K. Consecutive states share L-K bits: s_{t-1} >> K is the low L-K bits
-    of s_t. With `start` [B], s_0 is pinned and the walk must close into a cycle on it."""
+    of s_t. With `start` [B], s_0 is pinned and the walk must close into a cycle on it.
+    `compiled` runs the steps through torch.compile."""
     b, t = w.shape
     low = 1 << (depth - bits)  # prefixes shared between neighbouring states
     fan = 1 << bits
     mask = low - 1
     big = torch.finfo(torch.float32).max / 4
+    advance, retrace = _compiled() if compiled else (_advance, _retrace)
     cost = (w[:, :1] - states) ** 2  # [B, 2**L]
     if start is not None:
         keep = torch.zeros_like(cost, dtype=torch.bool)
         keep[torch.arange(b, device=w.device), start] = True
         cost = torch.where(keep, cost, torch.full_like(cost, big))
     back = torch.empty(t - 1, b, low, dtype=torch.uint8, device=w.device)
-    sv = states.view(fan, low)
-    for i in range(1, t):
-        # s_{i-1} = (p << K) | u, where p is the low L-K bits of s_i and u the code of value i-1.
-        best, arg = cost.view(b, low, fan).min(dim=-1)
-        back[i - 1] = arg.to(torch.uint8)
-        cost = ((w[:, i, None, None] - sv) ** 2 + best[:, None, :]).reshape(b, -1)
+    best, arg = cost.view(b, low, fan).min(dim=-1)
+    back[0] = arg.to(torch.uint8)
+    sv = states.view(low, fan)
+    for i in range(1, t - 1, STEPS):
+        j = min(i + STEPS, t - 1)
+        best, back[i:j] = advance(best, w[:, i:j], sv)
     if start is not None:
         # Closure: the stream past T*K bits wraps to the start, so s_{T-1} >> K = s_0's low bits.
         tail = ((start & mask) << bits).unsqueeze(1) + torch.arange(fan, device=w.device)
-        last = tail.gather(1, cost.gather(1, tail).argmin(dim=1, keepdim=True)).squeeze(1)
     else:
-        last = cost.argmin(dim=1)
+        tail = torch.arange(1 << depth, device=w.device).expand(b, -1)
+    cost = (w[:, t - 1 :] - states[tail]) ** 2 + best.gather(1, tail & mask)
+    s = tail.gather(1, cost.argmin(dim=1, keepdim=True)).squeeze(1)
     path = torch.empty(b, t, dtype=torch.int64, device=w.device)
-    path[:, t - 1] = last
-    s = last
-    for i in range(t - 1, 0, -1):
-        p = s & mask
-        u = back[i - 1].gather(1, p.unsqueeze(1)).squeeze(1).long()
-        s = (p << bits) | u
-        path[:, i - 1] = s
+    path[:, t - 1] = s
+    for j in range(t - 1, 0, -STEPS):
+        i = max(j - STEPS, 0)
+        s, path[:, i:j] = retrace(s, back[i:j], mask, bits)
     return path
 
 
-def encode(w: torch.Tensor, code: Code, *, states: torch.Tensor | None = None) -> torch.Tensor:
+def encode(
+    w: torch.Tensor, code: Code, *, states: torch.Tensor | None = None, compiled: bool = False
+) -> torch.Tensor:
     """Tail-biting Viterbi encoding of blocks w [B, T] -> codes [B, T] (uint8, below 2**K).
 
     Two passes (Appendix A.1): one over the block rotated by T/2, whose walk fixes the state at
@@ -214,19 +258,20 @@ def encode(w: torch.Tensor, code: Code, *, states: torch.Tensor | None = None) -
     sv = code.states(w.device) if states is None else states
     w = w.float()
     rotated = torch.roll(w, shifts=-(t // 2), dims=1)
-    seam = _viterbi(rotated, sv, code.depth, code.bits, None)[:, t - t // 2]
-    path = _viterbi(w, sv, code.depth, code.bits, seam)
+    seam = _viterbi(rotated, sv, code.depth, code.bits, None, compiled=compiled)
+    seam = seam[:, t - t // 2]
+    path = _viterbi(w, sv, code.depth, code.bits, seam, compiled=compiled)
     return (path & ((1 << code.bits) - 1)).to(torch.uint8)
 
 
 def quantize(
-    w: torch.Tensor, code: Code, *, chunk: int = 4096
+    w: torch.Tensor, code: Code, *, chunk: int = 4096, compiled: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode blocks w [B, T] and decode them back: (packed words [B, W], values [B, T])."""
     sv = code.states(w.device)
     words, values = [], []
     for i in range(0, w.shape[0], chunk):
-        packed = pack(encode(w[i : i + chunk], code, states=sv), code.bits)
+        packed = pack(encode(w[i : i + chunk], code, states=sv, compiled=compiled), code.bits)
         words.append(packed)
         values.append(decode(packed, code))
     return torch.cat(words), torch.cat(values)
@@ -273,6 +318,7 @@ def generate_table(
     damped: int = 4,
     seed: int = 0,
     device: str | torch.device = "cpu",
+    compiled: bool = False,
 ) -> tuple[Code, float]:
     """Lloyd's iteration on the trellis for a standard-normal target (Section 3.3): encode the
     samples with the current table, set each entry to the mean of the samples whose state indexes
@@ -287,15 +333,13 @@ def generate_table(
     mirror = torch.arange(TABLE_SIZE - 1, -1, -1, device=device)
 
     def score(t: torch.Tensor) -> float:
-        _, rec = quantize(held, Code(bits, depth, a0, a1, t))
+        _, rec = quantize(held, Code(bits, depth, a0, a1, t), compiled=compiled)
         return effective_bits(float(((rec - held) ** 2).mean()))
 
     best, best_bits = table.clone(), score(table)
     for r in range(rounds + damped):
         code = Code(bits, depth, a0, a1, table)
-        words = torch.cat(
-            [pack(encode(train[i : i + 4096], code), bits) for i in range(0, len(train), 4096)]
-        )
+        words, _ = quantize(train, code, compiled=compiled)
         idx = table_index(windows(words, bits), a0, a1).flatten()
         x = train.flatten()
         total = torch.zeros(TABLE_SIZE, dtype=torch.float64, device=device)

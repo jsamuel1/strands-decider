@@ -149,11 +149,13 @@ class _Taps:
 
     def _bwd(self, name: str) -> Any:
         def hook(mod: nn.Module, gin: Any, gout: tuple[torch.Tensor, ...]) -> None:
-            dy = gout[0].reshape(-1, gout[0].shape[-1]).float()
-            g = dy.T @ self.x.pop(name)  # [m, n], this sequence's weight gradient
-            m, n = g.shape
-            self.h_in[name].addmm_(g.T, g, alpha=1.0 / m)
-            self.h_out[name].addmm_(g, g.T, alpha=1.0 / n)
+            dy, x = gout[0].reshape(-1, gout[0].shape[-1]).float(), self.x.pop(name)
+            m, n = dy.shape[1], x.shape[1]
+            # G = dY^T X is this sequence's weight gradient [m, n]. Its rank is at most the
+            # sequence length, so the products go through the [tokens, tokens] Gram matrices:
+            # G^T G = X^T (dY dY^T) X and G G^T = dY^T (X X^T) dY.
+            self.h_in[name].addmm_(x.T, (dy @ dy.T) @ x, alpha=1.0 / m)
+            self.h_out[name].addmm_(dy.T, (x @ x.T) @ dy, alpha=1.0 / n)
 
         return hook
 
@@ -279,7 +281,13 @@ def make_code(
 ) -> tuple[cptc.Code, float]:
     damped = max(rounds // 3, 1)
     return cptc.generate_table(
-        depth, bits, samples=samples, rounds=rounds, damped=damped, device=device
+        depth,
+        bits,
+        samples=samples,
+        rounds=rounds,
+        damped=damped,
+        device=device,
+        compiled=device.startswith("cuda"),
     )
 
 
@@ -334,7 +342,10 @@ def cptc_cmd(
     tables: str | None = typer.Option(None, "--tables", help="From `tables`; else generated."),
     layers_range: str = typer.Option("", "--layers", help="a:b, the decoder layers of a shard."),
     seed: int = typer.Option(0, "--seed", help="The RHT sign vectors."),
-    group_tiles: int = typer.Option(1 << 14, "--group-tiles", help="Tiles per encoder call."),
+    group_tiles: int = typer.Option(1 << 13, "--group-tiles", help="Tiles per encoder call."),
+    group_layers: int = typer.Option(
+        1, "--group-layers", help="Decoder layers rounded together: more memory, fewer calls."
+    ),
     device: str = typer.Option("cuda", "--device"),
 ) -> None:
     """CPTC: RHT, one scale per matrix, adaptive rounding, K bits per value. A `--layers` shard
@@ -376,18 +387,18 @@ def cptc_cmd(
         ) -> tuple[torch.Tensor, torch.Tensor]:
             outs, vals = [], []
             for i in range(0, len(tiles), group_tiles):
-                w = cptc.pack(
-                    cptc.encode(tiles[i : i + group_tiles], code, states=states), code.bits
-                )
+                part = tiles[i : i + group_tiles]
+                codes_ = cptc.encode(part, code, states=states, compiled=device.startswith("cuda"))
+                w = cptc.pack(codes_, code.bits)
                 outs.append(w)
                 vals.append(cptc.decode(w, code))
             return torch.cat(outs), torch.cat(vals)
 
         group = [n for n in names if k_of[n] == k]
-        # One layer index at a time: its matrices round together, a quantizer call per step.
-        by_layer: dict[str, list[str]] = {}
+        # `group_layers` layers at a time: their matrices round together, a quantizer call per step.
+        by_layer: dict[int, list[str]] = {}
         for n in group:
-            by_layer.setdefault(n.split(".")[1], []).append(n)
+            by_layer.setdefault(int(n.split(".")[1]) // group_layers, []).append(n)
         rms_table = float(code.table.double().square().mean().sqrt())
         for idx, members in by_layer.items():
             jobs = []
@@ -422,7 +433,9 @@ def cptc_cmd(
                 tensors[f"{name}.scale"] = torch.tensor(scale, dtype=torch.float32)
                 r.release()
             print(
-                f"[cptc] layer {idx}: {len(members)} matrices, {time.time() - t0:.0f}s", flush=True
+                f"[cptc] layers {idx * group_layers}+{group_layers}: {len(members)} matrices, "
+                f"{time.time() - t0:.0f}s",
+                flush=True,
             )
     link_checkpoint(checkpoint, out)
     config = {
