@@ -40,10 +40,10 @@ Run order after freezing: CPTC K=4, CPTC K=3, torchao weight-only FP8, groupwise
 
 Dashes mean **not measured**, not zero. Memory columns are serving allocated after load / peak allocated; both are allocator measurements, not total board VRAM. Accuracy and ECE are reported before / after the refit.
 
-| Variant | Runtime | Resident / peak bytes | Quant file bytes | ECE pre / post | Accuracy pre / post | p50 / p95 s | Decision and reason |
+| Variant | Runtime | Resident / peak GiB | Quant file GiB | ECE pre / post | Accuracy pre / post | p50 / p95 s | Decision and reason |
 |---|---|---|---|---|---|---|---|
-| bf16 merged | bf16 | — | n/a | — | — | — | Baseline blocked: no usable GPU host. |
-| CPTC 4-bit | PyTorch per-forward | — | — | — | — | — | Not run: baseline and fixed bounds missing. |
+| bf16 merged | bf16 | 14.22 / 14.33 | n/a | 0.1005 / 0.0739 | 0.7420 / 0.7420 | 0.104 / 0.106 | Control. Three runs with identical scores. |
+| CPTC 4-bit | PyTorch per-forward | 8.71 / 9.57 | 1.84 | 0.1127 / 0.0887 | 0.7480 / 0.7480 | 3.181 / 3.190 | **Keep.** Passes: ECE 0.0887 against 0.0904, accuracy 0.7480 against 0.7320. The ECE margin is 0.0017. |
 | CPTC 3-bit | PyTorch per-forward | — | — | — | — | — | Not run: same blocker. |
 | FP8 | torchao | — | n/a (convert at load) | — | — | — | Not run: same blocker. |
 | GPTQ 4-bit | PyTorch per-forward | — | — | — | — | — | Not run: same blocker. |
