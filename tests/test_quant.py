@@ -357,3 +357,20 @@ def test_weight_bytes_count_what_an_fp8_weight_holds():
     assert quant_bench._weight_bytes(lin) == 64 * 32 * 2
     torchao.quantize_(lin, torchao.Float8WeightOnlyConfig())
     assert 64 * 32 <= quant_bench._weight_bytes(lin) < 64 * 32 * 1.2
+
+
+def test_reuse_decoded_changes_no_output(code):
+    import quant_bench
+
+    words, s_in, s_out, scale, _ = _cptc_layer(code, 32, 64, 0)
+    q, scales, zeros, _ = rounding.gptq(torch.randn(16, 32), torch.eye(32), group=32, block=32)
+    model = torch.nn.Sequential(
+        runtime.CPTCLinear(words, s_in, s_out, scale, code),
+        runtime.IntGroupLinear(runtime.pack_nibbles(q), scales, zeros, bits=4, group=32),
+    )
+    x = torch.randn(3, 64, dtype=torch.bfloat16)
+    want = model(x)
+    quant_bench.reuse_decoded(model)
+    model[0].words.zero_()  # the stored codes are not read again
+    model[1].packed.zero_()
+    assert torch.equal(model(x), want)

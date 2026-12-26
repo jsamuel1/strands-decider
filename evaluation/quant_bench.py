@@ -160,6 +160,18 @@ def _weight_bytes(module: torch.nn.Module) -> int:
     return sum(_tensor_bytes(t) for t in [*module.parameters(), *module.buffers()])
 
 
+def reuse_decoded(model: torch.nn.Module) -> None:
+    """Decode each per-forward layer once and hand every later forward that same tensor. The
+    outputs are bit-identical to decoding again; only the time and the memory change."""
+    for m in model.modules():
+        if isinstance(m, quant.runtime.CPTCLinear) and m.words is not None:
+            w = m._rotated(m.words).to(m.s_in.dtype)
+            m._rotated = lambda _, w=w: w  # type: ignore[method-assign]
+        elif isinstance(m, quant.runtime.IntGroupLinear) and m.packed is not None:
+            w = m._weight(m.packed).to(m.scales.dtype)
+            m._weight = lambda _, w=w: w  # type: ignore[method-assign]
+
+
 def _sync(device: str) -> None:
     if device.startswith("cuda"):
         torch.cuda.synchronize()
@@ -222,6 +234,12 @@ def run_cmd(
     write: bool = typer.Option(False, "--write-temperature"),
     device: str = typer.Option("cuda", "--device", help="cuda; cpu for a smoke run."),
     latency_n: int = typer.Option(30, "--latency-n"),
+    reuse: bool = typer.Option(
+        False,
+        "--reuse-decoded",
+        help="Score quality with weights decoded once: same outputs, faster. Memory after load, "
+        "serving memory and latency still use the real path; the evaluation peak is left out.",
+    ),
 ) -> None:
     """Load, fit the temperature on the train split, evaluate on the test split."""
     os.makedirs(out, exist_ok=True)
@@ -240,6 +258,9 @@ def run_cmd(
     after_load = torch.cuda.memory_allocated() if cuda else None
     weights = _weight_bytes(model.torso)
     length = model.config.max_length
+    if reuse:
+        with torch.no_grad():
+            reuse_decoded(model)
 
     if cuda:
         torch.cuda.reset_peak_memory_stats()
@@ -248,7 +269,7 @@ def run_cmd(
         model, test, device=device, batch_size=batch_size, max_length=length
     )
     eval_s = time.perf_counter() - t1
-    peak = torch.cuda.max_memory_allocated() if cuda else None
+    peak = torch.cuda.max_memory_allocated() if cuda and not reuse else None
     cl, cy, cs, _ = collect_logits(
         model, calib, device=device, batch_size=batch_size, max_length=length
     )
@@ -273,6 +294,7 @@ def run_cmd(
         "quant_mode": None if q is None else ("torchao" if q["format"] == "fp8" else quant_mode),
         "gpu": torch.cuda.get_device_name() if cuda else device,
         "readout_dtype": readout_dtype,
+        "reuse_decoded": reuse,
         "dataset_revision": REVISION,
         "torch": torch.__version__,
         "memory": {
